@@ -27,7 +27,7 @@ or from OpenCode, press <kbd>ctrl</kbd>+<kbd>p</kbd> -> "Install Plugin" -> "@st
 
 - [`@streetturtle/opencode-open-in`](./plugins/open-in) - quick buttons to open the current session folder in Zed, VS Code, or Cursor.
 - [`@streetturtle/opencode-context-progress`](./plugins/context-progress)` - context usage progress bar with token usage, window limit, and spend.
-- [`@streetturtle/opencode-recap`](./plugins/recap) - one-click AI recap for the current session.
+- [`@streetturtle/opencode-recap`](./plugins/recap) - one-click AI recap for the current session, optionally regenerated after idling.
 - [`@streetturtle/opencode-session-tokens`](./plugins/session-tokens) - collapsible session token totals with per-model breakdown.
 - [`@streetturtle/opencode-current-prompt`](./plugins/current-prompt) - keeps the latest user prompt visible in the sidebar.
 - [`@streetturtle/opencode-current-model`](./plugins/current-model) - shows the current model and provider; click to open the model picker.

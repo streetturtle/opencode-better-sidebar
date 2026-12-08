@@ -5,16 +5,25 @@ import { SyntaxStyle, TextAttributes } from "@opentui/core"
 
 const PROMPTS_UNTIL_STALE = 3
 const RECENT_MESSAGES = 10
+const IDLE_TICK_MS = 5_000
+const MIN_IDLE_REGEN_SEC = 10
 
 // Module-level signals so the View component reacts to changes
 const recapSignals = new Map<string, ReturnType<typeof createSignal<string | null>>>()
 const loadingSignals = new Map<string, ReturnType<typeof createSignal<boolean>>>()
 // Counts user prompts sent after the last recap was generated
 const promptCounters = new Map<string, number>()
+// Last time a session's execution changed state (prompt, completion, failure, or interruption)
+const lastActivityAt = new Map<string, number>()
+// Last automatic recap attempt per session; throttles retries after a failed attempt
+const lastAutoRecapAt = new Map<string, number>()
+// Sessions with a recap generation in flight; their own execution events are not user prompts
+const generatingSessions = new Set<string>()
 
 type RecapOptions = {
   providerID?: string
   modelID?: string
+  idleRegenSec?: number
 }
 
 type ModelChoice = {
@@ -39,6 +48,18 @@ function readConfiguredModel(options: RecapOptions | undefined): ModelChoice | u
     providerID: providerID!,
     id: modelID!,
   }
+}
+
+function readIdleRegenSec(options: RecapOptions | undefined): number | undefined {
+  const raw = options?.idleRegenSec
+
+  if (raw === undefined || raw === null) return undefined
+
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw < MIN_IDLE_REGEN_SEC) {
+    throw new Error(`Invalid recap plugin config: idleRegenSec must be a number of seconds >= ${MIN_IDLE_REGEN_SEC}`)
+  }
+
+  return raw
 }
 
 function inferSessionModel(messages: any[]): ModelChoice | undefined {
@@ -150,29 +171,48 @@ function setup(context: Plugin.Context) {
   const { client } = context
   const recapOptions = context.options as RecapOptions | undefined
   let configuredRecapModel: ModelChoice | undefined
+  let idleRegenSec: number | undefined
   let optionsError: string | undefined
 
   try {
     configuredRecapModel = readConfiguredModel(recapOptions)
+    idleRegenSec = readIdleRegenSec(recapOptions)
   } catch (err: any) {
     optionsError = err?.message ?? String(err)
   }
 
-  // Track user prompts per session and clear stale recaps
-  const stopExecutionListener = context.data.on("session.execution.started", (e) => {
-    const sessionID = e.data.sessionID
-    if (!sessionID) return
-    const [recap] = getRecapSignal(sessionID)
-    if (recap() === null) return
+  // Track user prompts per session, clear stale recaps, and record execution
+  // activity for the idle auto-recap
+  const stopListeners: (() => void)[] = []
 
-    const count = (promptCounters.get(sessionID) ?? 0) + 1
-    promptCounters.set(sessionID, count)
-    if (count >= PROMPTS_UNTIL_STALE) {
-      const [, setRecap] = getRecapSignal(sessionID)
-      setRecap(null)
-      promptCounters.set(sessionID, 0)
-    }
-  })
+  stopListeners.push(
+    context.data.on("session.execution.started", (e) => {
+      const sessionID = e.data.sessionID
+      if (!sessionID) return
+      lastActivityAt.set(sessionID, Date.now())
+      // The recap's own generation is not a new user prompt
+      if (generatingSessions.has(sessionID)) return
+
+      const count = (promptCounters.get(sessionID) ?? 0) + 1
+      promptCounters.set(sessionID, count)
+      const [recap] = getRecapSignal(sessionID)
+      // With idle auto-recap enabled the recap refreshes in place instead of clearing
+      if (idleRegenSec === undefined && recap() !== null && count >= PROMPTS_UNTIL_STALE) {
+        const [, setRecap] = getRecapSignal(sessionID)
+        setRecap(null)
+        promptCounters.set(sessionID, 0)
+      }
+    }),
+  )
+
+  for (const type of ["session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"] as const) {
+    stopListeners.push(
+      context.data.on(type, (e) => {
+        const sessionID = e.data.sessionID
+        if (sessionID) lastActivityAt.set(sessionID, Date.now())
+      }),
+    )
+  }
 
   async function generateRecap(sessionID: string) {
     const [, setRecap] = getRecapSignal(sessionID)
@@ -181,6 +221,7 @@ function setup(context: Plugin.Context) {
     let timeoutHandle: ReturnType<typeof setTimeout> | undefined
 
     setLoading(true)
+    generatingSessions.add(sessionID)
 
     const [currentRecap] = getRecapSignal(sessionID)
     const previousRecap = currentRecap()
@@ -245,6 +286,7 @@ ${transcript}`
       const reason = abort.signal.aborted ? abort.signal.reason : err
       setRecap(`*Error (${modelLabel}): ${reason?.message ?? String(reason)}*`)
     } finally {
+      generatingSessions.delete(sessionID)
       if (timeoutHandle) {
         clearTimeout(timeoutHandle)
       }
@@ -262,7 +304,33 @@ ${transcript}`
     ),
   })
 
-  return () => stopExecutionListener()
+  // Idle auto-recap: after the session has been idle for idleRegenSec seconds,
+  // refresh the recap when the session has new content since the last recap
+  // (or never had one). Nothing new means nothing to regenerate.
+  let idleTimer: ReturnType<typeof setInterval> | undefined
+  if (idleRegenSec !== undefined && !optionsError) {
+    const idleMs = idleRegenSec * 1000
+    idleTimer = setInterval(() => {
+      const now = Date.now()
+      for (const [sessionID, lastAt] of lastActivityAt) {
+        if (now - lastAt < idleMs) continue
+        // Throttle retries: at most one automatic attempt per idle window
+        const lastAuto = lastAutoRecapAt.get(sessionID) ?? 0
+        if (now - lastAuto < idleMs) continue
+        if ((promptCounters.get(sessionID) ?? 0) <= 0) continue
+        if (context.data.session.status(sessionID) === "running") continue
+        const [loading] = getLoadingSignal(sessionID)
+        if (loading()) continue
+        lastAutoRecapAt.set(sessionID, now)
+        void generateRecap(sessionID)
+      }
+    }, IDLE_TICK_MS)
+  }
+
+  return () => {
+    for (const stop of stopListeners) stop()
+    if (idleTimer) clearInterval(idleTimer)
+  }
 }
 
 export default Plugin.define({
